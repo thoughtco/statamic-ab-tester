@@ -2,11 +2,13 @@
 <?php
 
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Event;
 use Statamic\Facades\Permission;
 use Statamic\StaticCaching\StaticCacheManager;
 use Thoughtco\StatamicABTester\Contracts\ExperimentRepository;
 use Thoughtco\StatamicABTester\Contracts\GoalRepository;
 use Thoughtco\StatamicABTester\StaticCaching\ABCacher;
+use Thoughtco\StatamicABTester\Tags\ABTags;
 use Thoughtco\StatamicABTester\Tests\TestCase;
 
 uses(TestCase::class);
@@ -50,5 +52,13 @@ describe('Service Provider', function () {
         expect(config('statamic-ab-tester'))->toBeArray();
         expect(config('statamic-ab-tester.experiments.path'))->not->toBeEmpty();
         expect(config('statamic-ab-tester.goals.path'))->not->toBeEmpty();
+    });
+
+    it('renders the tracking js again for each octane request', function () {
+        ABTags::$jsHasBeenRendered = true;
+
+        Event::dispatch('Laravel\\Octane\\Events\\RequestReceived');
+
+        expect(ABTags::$jsHasBeenRendered)->toBeFalse();
     });
 });

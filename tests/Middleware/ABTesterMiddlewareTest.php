@@ -162,4 +162,53 @@ describe('AB Tester Middleware', function () {
         expect($response->headers->get('X-ABTester-Experiments'))->toContain($experiment->id().':2');
     });
 
+    it('does not stack augmentation hooks or apply them outside its request', function () {
+        $collection = tap(Collection::make('pages'))->save();
+
+        $entry = tap(Entry::make()
+            ->collection('pages')
+            ->slug('hooked-page')
+            ->data(['title' => 'Original Title']))
+            ->save();
+
+        $experiment = tap(Experiment::make()
+            ->title('Hook Experiment')
+            ->type('item')
+            ->published(true)
+            ->data([
+                'item_id' => $entry->id(),
+                'experiment_fields' => ['values' => ['title' => 'Updated Title']],
+            ]))
+            ->save();
+
+        session()->put('statamic.ab.'.$experiment->id(), 2);
+
+        $hookCount = fn () => count(app('statamic.hooks')[get_class($entry)]['augmented'] ?? []);
+
+        // under Octane the app (and its hooks) outlive a request, and the
+        // middleware runs again for every request the worker handles
+        foreach (range(1, 3) as $i) {
+            $response = (new ABTesterMiddleware)->handle(Request::create('/'), function () use ($entry) {
+                expect(Entry::find($entry->id())->toAugmentedCollection()->get('title')->value())->toBe('Updated Title');
+
+                return response('OK');
+            });
+
+            expect($response->headers->get('X-ABTester-Experiments'))->toBe($experiment->id().':2');
+        }
+
+        expect($hookCount())->toBe(1);
+
+        // one hit per request, not one per hook registered so far
+        expect($experiment->resultsQuery()->where('type', 'hit')->count())->toBe(3);
+
+        // and once the request is done its experiments no longer apply, e.g. to
+        // a control panel request handled next by the same worker. (A fresh
+        // instance, since the test cache store hands back the one that was
+        // given variant values during the requests above.)
+        $fresh = Entry::make()->collection('pages')->id($entry->id())->slug('hooked-page')->data(['title' => 'Original Title']);
+
+        expect($fresh->toAugmentedCollection()->get('title')->value())->toBe('Original Title');
+        expect($experiment->resultsQuery()->where('type', 'hit')->count())->toBe(3);
+    });
 });

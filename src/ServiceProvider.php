@@ -2,6 +2,7 @@
 
 namespace Thoughtco\StatamicABTester;
 
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Route;
 use Statamic\Facades\CP\Nav;
 use Statamic\Facades\Permission;
@@ -60,7 +61,8 @@ class ServiceProvider extends AddonServiceProvider
             ->createAddonGoalRepository()
             ->createAddonPermissions()
             ->pushAddonMiddleware()
-            ->extendFieldConfigs();
+            ->extendFieldConfigs()
+            ->resetStateBetweenOctaneRequests();
     }
 
     public function register()
@@ -135,6 +137,20 @@ class ServiceProvider extends AddonServiceProvider
         // default cache doesn't wipe statically cached pages too
         app(StaticCacheManager::class)->extend('ab', function ($app, $config) {
             return new ABCacher($app[StaticCacheManager::class]->cacheStore(), $config);
+        });
+
+        return $this;
+    }
+
+    /**
+     * Under Octane the app boots once per worker, so anything kept between calls
+     * (like statics) lasts for every request the worker handles, not just one.
+     */
+    private function resetStateBetweenOctaneRequests()
+    {
+        // Listened for by name, since Octane isn't necessarily installed.
+        Event::listen('Laravel\Octane\Events\RequestReceived', function () {
+            Tags\ABTags::$jsHasBeenRendered = false;
         });
 
         return $this;
