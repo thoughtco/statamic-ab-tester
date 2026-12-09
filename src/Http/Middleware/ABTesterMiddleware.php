@@ -11,10 +11,29 @@ use Statamic\Structures\AugmentedPage;
 use Statamic\Structures\Page;
 use Statamic\Support\Arr;
 use Thoughtco\StatamicABTester\Facades\Experiment;
+use WeakMap;
 
 class ABTesterMiddleware
 {
     public $abTesterExperiments = [];
+
+    /**
+     * The middleware handling the current request, if it has experiments to apply.
+     */
+    private static ?self $current = null;
+
+    /**
+     * The hook registries the augmentation hooks have been added to.
+     *
+     * Hooks are kept on the app, which under Octane lasts for the whole worker
+     * rather than one request, so they're added once per registry and look up
+     * the current request's experiments when they run.
+     */
+    private static ?WeakMap $hookedRegistries = null;
+
+    private ?Collection $experiments = null;
+
+    private ?Collection $alreadyAugmented = null;
 
     public function handle($request, Closure $next)
     {
@@ -31,69 +50,106 @@ class ABTesterMiddleware
             return $next($request);
         }
 
-        $this->setupAugmentationHooks($experiments);
+        $this->experiments = $experiments;
+        $this->alreadyAugmented = collect();
+        $this->abTesterExperiments = [];
 
-        $response = $next($request);
+        $this->setupAugmentationHooks();
+
+        $previous = static::$current;
+        static::$current = $this;
+
+        try {
+            $response = $next($request);
+        } finally {
+            static::$current = $previous;
+        }
 
         $response->headers->set('X-ABTester-Experiments', collect($this->abTesterExperiments)->filter()->unique()->sort()->join(','));
 
         return $response;
     }
 
-    private function setupAugmentationHooks(Collection $experiments)
+    private function setupAugmentationHooks()
     {
-        $self = $this;
+        $registry = app('statamic.hooks');
 
-        $alreadyAugmented = collect();
+        static::$hookedRegistries ??= new WeakMap;
 
-        $augmentFunction = function ($augmented, $next) use ($alreadyAugmented, $experiments, $self) {
-            $item = $augmented;
+        if (isset(static::$hookedRegistries[$registry])) {
+            return $this;
+        }
 
-            if ($augmented instanceof AugmentedPage) {
-                if (! $item = $this->entry()) {
-                    return $next($augmented);
-                }
-            }
+        static::$hookedRegistries[$registry] = true;
 
-            $id = $item instanceof AugmentedEntry ? $item->get('id')->raw() : $item->id;
-
-            if (! $experiment = $experiments->get($id)) {
+        $augmentFunction = function ($augmented, $next) {
+            if (! $self = ABTesterMiddleware::current()) {
                 return $next($augmented);
             }
 
-            if ($already = $alreadyAugmented->get($id)) {
-                return $next($already);
-            }
-
-            $variant = null;
-
-            if ($experiment->type() == 'item') {
-                $variant = $experiment->chooseVariation();
-
-                $experiment->recordHit($variant);
-
-                $augmented = $self->populateVariationForItemExperiment(
-                    experiment: $experiment,
-                    item: $item,
-                    variant: $variant
-                );
-
-                $alreadyAugmented->put($id, $augmented);
-            }
-
-            if ($variant !== null) {
-                $self->abTesterExperiments[] = $experiment->id().':'.$variant;
-
-                session()->put('statamic.ab.'.$experiment->id(), $variant);
-            }
-
-            return $next($augmented);
+            return $next($self->augment($this, $augmented));
         };
 
         Page::hook('augmented', $augmentFunction);
         app(Entry::class)::hook('augmented', $augmentFunction);
 
         return $this;
+    }
+
+    /**
+     * @internal
+     */
+    public static function current(): ?self
+    {
+        return static::$current;
+    }
+
+    /**
+     * @internal
+     */
+    public function augment($augmentable, $augmented)
+    {
+        $item = $augmented;
+
+        if ($augmented instanceof AugmentedPage) {
+            if (! $item = $augmentable->entry()) {
+                return $augmented;
+            }
+        }
+
+        $id = $item instanceof AugmentedEntry ? $item->get('id')->raw() : $item->id;
+
+        if (! $experiment = $this->experiments->get($id)) {
+            return $augmented;
+        }
+
+        if ($already = $this->alreadyAugmented->get($id)) {
+            return $already;
+        }
+
+        $variant = null;
+
+        if ($experiment->type() == 'item') {
+            $variant = $experiment->chooseVariation();
+
+            $experiment->recordHit($variant);
+
+            $augmented = $this->populateVariationForItemExperiment(
+                experiment: $experiment,
+                item: $item,
+                variant: $variant
+            );
+
+            $this->alreadyAugmented->put($id, $augmented);
+        }
+
+        if ($variant !== null) {
+            $this->abTesterExperiments[] = $experiment->id().':'.$variant;
+
+            session()->put('statamic.ab.'.$experiment->id(), $variant);
+        }
+
+        return $augmented;
     }
 
     public function populateVariationForItemExperiment($experiment, $item, $variant)
